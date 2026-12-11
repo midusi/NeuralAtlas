@@ -9,18 +9,19 @@ from dataclasses import dataclass
 from typing import Literal, cast, get_args
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from torchvision import transforms
 
 from backend.ai_dataset.core import loads_fenced_json
 
-PROMPT_VERSION = "attribution-description-v1"
+PROMPT_VERSION = "attribution-description-hot-cell-3x3-v1"
 OVERLAY_VERSION = "jet-uniform-opacity-v2"
 VLM_IMAGE_SIZE = 512
 # The crop of the ImageNet specs in model_specs/, so the VLM sees the classifier's pixels.
 MODEL_VIEW = transforms.Compose([transforms.Resize(256), transforms.CenterCrop(224)])
 Focus = Literal["subject", "background", "mixed", "unclear"]
 FOCUS_VALUES = frozenset(get_args(Focus))
+HOT_CELLS = frozenset(f"{column}{row}" for row in range(1, 4) for column in "ABC")
 
 PROMPT = """Rojo y amarillo indican mayor magnitud de atribución, verde una
 magnitud intermedia, y azul o transparente una magnitud menor.
@@ -31,14 +32,19 @@ favorece la clase, porque el mapa usa valores absolutos. Si no es claro, decilo.
 
 Clase objetivo: {target_label}.
 
-Respondé en español como JSON:
-{{"description":"...","focus":"subject|background|mixed|unclear"}}"""
+Además, elegí una celda de la grilla 3x3 dibujada sobre el segundo recorte que
+contenga el máximo del mapa. Columnas A, B y C de izquierda a derecha; filas
+1, 2 y 3 de arriba hacia abajo. Elegí una celda incluso si no es claro.
+
+Respondé en español como JSON (reemplazá A1 por la celda elegida):
+{{"description":"...","focus":"subject|background|mixed|unclear","hot_cell":"A1"}}"""
 
 
 @dataclass(frozen=True, slots=True)
 class VlmDescription:
     description: str
     focus: Focus
+    hot_cell: str
 
     @classmethod
     def from_dict(cls, value: object) -> "VlmDescription":
@@ -50,10 +56,13 @@ class VlmDescription:
             raise ValueError("VLM response has no description")
         if focus not in FOCUS_VALUES:
             raise ValueError(f"Invalid VLM focus: {focus!r}")
-        return cls(description=description.strip(), focus=cast(Focus, focus))
+        hot_cell = value.get("hot_cell")
+        if hot_cell not in HOT_CELLS:
+            raise ValueError(f"Invalid VLM hot cell: {hot_cell!r}")
+        return cls(description.strip(), cast(Focus, focus), cast(str, hot_cell))
 
     def to_dict(self) -> dict[str, str]:
-        return {"description": self.description, "focus": self.focus}
+        return {"description": self.description, "focus": self.focus, "hot_cell": self.hot_cell}
 
 
 def model_view(original: Image.Image) -> Image.Image:
@@ -62,7 +71,8 @@ def model_view(original: Image.Image) -> Image.Image:
 
 
 def vlm_data_url(image: Image.Image) -> str:
-    """PNG data URL of `image` upscaled to the size the VLM is shown.
+    """PNG data URL of `image` upscaled to the size the VLM is shown, with the 3x3 grid
+    the prompt refers to.
 
     The crop does not depend on the attribution method, so a caller describing
     several methods for one image encodes it once and reuses the string.
@@ -71,6 +81,12 @@ def vlm_data_url(image: Image.Image) -> str:
         (VLM_IMAGE_SIZE, VLM_IMAGE_SIZE),
         Image.Resampling.LANCZOS,
     )
+    draw = ImageDraw.Draw(upscaled)
+    for coordinate in (VLM_IMAGE_SIZE // 3, 2 * VLM_IMAGE_SIZE // 3):
+        for endpoints in (((coordinate, 0), (coordinate, VLM_IMAGE_SIZE - 1)),
+                          ((0, coordinate), (VLM_IMAGE_SIZE - 1, coordinate))):
+            draw.line(endpoints, fill="black", width=4)
+            draw.line(endpoints, fill="white", width=2)
     buffer = io.BytesIO()
     upscaled.save(buffer, format="PNG")
     encoded = base64.b64encode(buffer.getvalue()).decode("ascii")
@@ -115,6 +131,8 @@ class LlamaVlmClient:
             "seed": self.seed,
             "max_tokens": 128,
             "response_format": {"type": "json_object"},
+            # Thinking models (Gemma 4, Qwen3.6) would spend the 128 tokens reasoning.
+            "chat_template_kwargs": {"enable_thinking": False},
         }
         request = urllib.request.Request(
             self.url,
